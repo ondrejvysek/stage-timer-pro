@@ -4,7 +4,7 @@ const { Server } = require('socket.io');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { exec } = require('child_process');
+const { exec, spawn } = require('child_process');
 
 const app = express();
 
@@ -387,13 +387,58 @@ app.get('/api/system/restart', (req, res) => {
     });
 });
 
-app.get('/api/system/update', (req, res) => {
-    res.send('Pulling Firmware and System Updates (This may take a few minutes)...');
-    const updateCmd = 'git pull && npm install && sudo apt update && sudo apt upgrade -y && sudo systemctl restart stage-timer';
-    exec(updateCmd, { cwd: __dirname }, (error) => {
-        if (error) console.error(`Update error: ${error}`);
+// Firmware update with progress. The UI polls /api/system/update/status.
+// "sudo -n" fails at once instead of waiting for a password nobody can type.
+let updateState = { running: false, ok: null, step: '', log: [] };
+
+function updateLog(line) {
+    updateState.log.push(line);
+    if (updateState.log.length > 200) updateState.log.shift();
+}
+
+function runUpdateStep(label, cmd) {
+    return new Promise(resolve => {
+        updateState.step = label;
+        updateLog(`> ${label}`);
+        const p = spawn('sh', ['-c', cmd], { cwd: __dirname });
+        const onData = d => d.toString().split('\n').filter(Boolean).forEach(updateLog);
+        p.stdout.on('data', onData);
+        p.stderr.on('data', onData);
+        p.on('error', e => { updateLog(`ERROR: ${e.message}`); resolve(false); });
+        p.on('close', code => {
+            if (code !== 0) updateLog(`FAILED (exit ${code}): ${label}`);
+            resolve(code === 0);
+        });
     });
+}
+
+app.get('/api/system/update', (req, res) => {
+    if (updateState.running) return res.status(409).json({ error: 'Update already running' });
+    updateState = { running: true, ok: null, step: 'Starting', log: [] };
+    res.json({ started: true });
+    (async () => {
+        if (!(await runUpdateStep('Pulling code (git pull)', 'git pull'))) return finishUpdate(false);
+        if (!(await runUpdateStep('Installing packages (npm install)', 'npm install'))) return finishUpdate(false);
+        // OS updates are optional: skip them if the service user has no passwordless sudo for apt.
+        if (await runUpdateStep('Updating package lists (apt update)', 'sudo -n apt update')) {
+            await runUpdateStep('Upgrading system packages (apt upgrade)', 'sudo -n apt upgrade -y');
+        } else {
+            updateLog('Skipped OS updates: the service user needs passwordless sudo for apt.');
+        }
+        finishUpdate(true);
+        // Restart so the new code runs. Fall back to exiting: systemd (Restart=always) starts us again.
+        const restarted = await runUpdateStep('Restarting service', 'sudo -n systemctl restart stage-timer');
+        if (!restarted) setTimeout(() => process.exit(0), 1000);
+    })();
 });
+
+function finishUpdate(ok) {
+    updateState.running = false;
+    updateState.ok = ok;
+    updateState.step = ok ? 'Update installed, restarting' : 'Update failed';
+}
+
+app.get('/api/system/update/status', (req, res) => res.json(updateState));
 
 app.get('/api/system/hostname', (req, res) => {
     const name = req.query.name;
@@ -407,8 +452,11 @@ app.get('/api/system/hostname', (req, res) => {
 
 app.get('/api/system/ap', (req, res) => {
     const action = req.query.action === 'on' ? 'up' : 'down';
-    exec(`sudo nmcli con ${action} StageTimer_Fallback`);
-    res.send(`AP ${action}`);
+    // "sudo -n" fails at once if a password would be needed; report the real result.
+    exec(`sudo -n nmcli con ${action} StageTimer_Fallback`, (error, stdout, stderr) => {
+        if (error) return res.status(500).send((stderr || error.message).trim());
+        res.send(`AP ${action}`);
+    });
 });
 
 app.get('/api/system/ap/status', (req, res) => {
@@ -419,19 +467,30 @@ app.get('/api/system/ap/status', (req, res) => {
     });
 });
 
+// Splits `nmcli -t` output. Fields are separated by ':' and a ':' inside an SSID is escaped as '\:'.
+function parseWifiList(stdout) {
+    const best = new Map();
+    stdout.split('\n').forEach(line => {
+        const i = line.lastIndexOf(':');
+        if (i < 1) return;
+        const ssid = line.slice(0, i).replace(/\\(.)/g, '$1');
+        const signal = parseInt(line.slice(i + 1), 10) || 0;
+        if (ssid.trim() === '') return;
+        if (!best.has(ssid) || best.get(ssid) < signal) best.set(ssid, signal);
+    });
+    return [...best].map(([ssid, signal]) => ({ ssid, signal: String(signal) }))
+                    .sort((a, b) => b.signal - a.signal);
+}
+
 app.get('/api/system/wifi/scan', (req, res) => {
-    exec('sudo nmcli -t -f SSID,SIGNAL dev wifi list', (error, stdout) => {
-        if (error) return res.status(500).json([]);
-        const networks = [];
-        const seen = new Set();
-        stdout.split('\n').forEach(line => {
-            const [ssid, signal] = line.split(':');
-            if (ssid && ssid.trim() !== '' && !seen.has(ssid)) {
-                seen.add(ssid);
-                networks.push({ ssid, signal });
-            }
+    const list = 'sudo -n nmcli -t -f SSID,SIGNAL dev wifi list';
+    // Ask for a fresh scan; if the radio refuses (scanned a moment ago), fall back to the cached list.
+    exec(`${list} --rescan yes`, { timeout: 30000 }, (error, stdout) => {
+        if (!error) return res.json(parseWifiList(stdout));
+        exec(list, { timeout: 15000 }, (error2, stdout2, stderr2) => {
+            if (error2) return res.status(500).json({ error: (stderr2 || error2.message).trim() });
+            res.json(parseWifiList(stdout2));
         });
-        res.json(networks);
     });
 });
 
