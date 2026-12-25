@@ -157,6 +157,7 @@
                 <div class="sys-row" style="margin-top: 15px;">
                     <button onclick="updateFirmware()" class="sys-btn sys-btn-warn" style="flex: 1;">PULL FIRMWARE UPDATE (GIT)</button>
                 </div>
+                <pre id="update-status" class="hidden" style="margin-top:10px; font-size:12px; white-space:pre-wrap; max-height:160px; overflow:auto;"></pre>
             </div>
 
             <div class="sys-group">
@@ -372,9 +373,15 @@
         function confirmRestart() { fetch('/api/system/restart'); document.getElementById('restart-modal').classList.remove('active'); setTimeout(() => { window.location.reload(); }, 4000); }
         
         async function scanWifi() {
-            document.getElementById('wifi-status').innerText = "Scanning...";
-            const res = await fetch('/api/system/wifi/scan');
-            const networks = await res.json();
+            const status = document.getElementById('wifi-status');
+            status.innerText = "Scanning...";
+            let networks = [];
+            try {
+                const res = await fetch('/api/system/wifi/scan');
+                const data = await res.json();
+                if (!res.ok) { status.innerText = "Scan failed: " + (data.error || res.status); return; }
+                networks = data;
+            } catch (e) { status.innerText = "Scan failed: could not reach the timer."; return; }
             const select = document.getElementById('wifi-ssid');
             select.innerHTML = '<option value="">Select a Network...</option>';
             networks.forEach(n => {
@@ -383,7 +390,7 @@
                 select.appendChild(opt);
             });
             document.getElementById('wifi-select-row').classList.remove('hidden');
-            document.getElementById('wifi-status').innerText = "";
+            status.innerText = networks.length ? "" : "No networks found. If the hotspot is on, turn it off and scan again.";
         }
 
         function toggleWifiPass() {
@@ -427,9 +434,41 @@
             } catch(e) {}
         }
 
-        async function toggleAP(action) { await fetch(`/api/system/ap?action=${action}`); setTimeout(checkAPStatus, 2000); }
+        async function toggleAP(action) {
+            try {
+                const res = await fetch(`/api/system/ap?action=${action}`);
+                if (!res.ok) alert('Could not change the hotspot: ' + (await res.text()));
+            } catch (e) { alert('Could not reach the timer.'); }
+            setTimeout(checkAPStatus, 2000);
+        }
         function setHostname() { const name = document.getElementById('sys-hostname').value; if(name) fetch(`/api/system/hostname?name=${encodeURIComponent(name)}`); }
-        function updateFirmware() { if(confirm('Pull updates and restart?')) fetch('/api/system/update'); }
+        async function updateFirmware() {
+            if (!confirm('Pull updates and restart?')) return;
+            const box = document.getElementById('update-status');
+            box.classList.remove('hidden');
+            box.innerText = 'Starting update...';
+            try {
+                const r = await fetch('/api/system/update');
+                if (r.status === 409) box.innerText = 'An update is already running...';
+                else if (!r.ok) { box.innerText = 'Could not start the update.'; return; }
+            } catch (e) { box.innerText = 'Could not reach the timer.'; return; }
+            let misses = 0, polls = 0;
+            const poll = setInterval(async () => {
+                polls++;
+                try {
+                    const s = await (await fetch('/api/system/update/status')).json();
+                    if (misses > 0) { // the service went away and came back: it restarted
+                        clearInterval(poll);
+                        box.innerText = 'Update installed. Reloading...';
+                        setTimeout(() => window.location.reload(), 1500);
+                        return;
+                    }
+                    box.innerText = s.step + '\n' + s.log.slice(-6).join('\n');
+                    if (s.ok === false) clearInterval(poll);
+                    if (polls > 120) clearInterval(poll);
+                } catch (e) { misses++; box.innerText = 'Restarting the timer service...'; }
+            }, 1500);
+        }
 
         function handleLogoSelection(input) {
             const file = input.files[0];
